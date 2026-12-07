@@ -83,6 +83,28 @@ fn cmd_install(cwd: &Path, specs: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(unix)]
+fn shell_escape(arg: &str) -> String {
+    if !arg.is_empty()
+        && arg
+            .bytes()
+            .all(|b| matches!(b, b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'_' | b'.' | b'/' | b'-' | b'=' | b'+' | b':'))
+    {
+        return arg.to_string();
+    }
+    format!("'{}'", arg.replace('\'', "'\\''"))
+}
+
+#[cfg(windows)]
+fn shell_escape(arg: &str) -> String {
+    if !arg.is_empty()
+        && !arg.bytes().any(|b| matches!(b, b' ' | b'\t' | b'"' | b'&' | b'|' | b'<' | b'>' | b'^' | b'%'))
+    {
+        return arg.to_string();
+    }
+    format!("\"{}\"", arg.replace('"', "\"\""))
+}
+
 fn cmd_run(cwd: &Path, args: &[String]) -> Result<(), String> {
     let script_name = args.first().ok_or("usage: sailor run <script>")?;
     let pkg = PackageJson::load(&cwd.join("package.json"))?;
@@ -92,7 +114,8 @@ fn cmd_run(cwd: &Path, args: &[String]) -> Result<(), String> {
         .ok_or_else(|| format!("script '{script_name}' not found in package.json"))?;
 
     let extra = if args.len() > 1 {
-        format!(" {}", args[1..].join(" "))
+        let escaped: Vec<String> = args[1..].iter().map(|a| shell_escape(a)).collect();
+        format!(" {}", escaped.join(" "))
     } else {
         String::new()
     };
@@ -181,8 +204,12 @@ fn cmd_remove(cwd: &Path, names: &[String]) -> Result<(), String> {
         }
         pkg.dependencies.remove(name);
         let dir = cwd.join("node_modules").join(name);
-        if dir.exists() {
-            fs::remove_dir_all(&dir).map_err(|e| format!("remove {}: {e}", dir.display()))?;
+        if let Ok(meta) = fs::symlink_metadata(&dir) {
+            if meta.file_type().is_symlink() || meta.is_file() {
+                fs::remove_file(&dir).map_err(|e| format!("remove {}: {e}", dir.display()))?;
+            } else {
+                fs::remove_dir_all(&dir).map_err(|e| format!("remove {}: {e}", dir.display()))?;
+            }
         }
         println!("- {name}");
     }
@@ -214,5 +241,20 @@ fn main() -> ExitCode {
         ExitCode::FAILURE
     } else {
         ExitCode::SUCCESS
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_shell_escape() {
+        assert_eq!(shell_escape("--watch"), "--watch");
+        #[cfg(unix)]
+        {
+            assert_eq!(shell_escape("foo; rm -rf /"), "'foo; rm -rf /'");
+            assert_eq!(shell_escape("it's"), "'it'\\''s'");
+        }
     }
 }

@@ -1,8 +1,11 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
-use std::fs;
+use std::fs::{self, File};
+use std::io::Read;
 use std::path::Path;
+
+const MAX_PACKAGE_JSON_BYTES: u64 = 10 * 1024 * 1024;
 
 /// Minimal representation of `package.json`, preserving any extra fields.
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -23,8 +26,15 @@ pub struct PackageJson {
 
 impl PackageJson {
     pub fn load(path: &Path) -> Result<Self, String> {
-        let content = fs::read_to_string(path)
+        let file = File::open(path)
             .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
+        let mut content = String::new();
+        file.take(MAX_PACKAGE_JSON_BYTES + 1)
+            .read_to_string(&mut content)
+            .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
+        if content.len() as u64 > MAX_PACKAGE_JSON_BYTES {
+            return Err(format!("{} exceeds maximum allowed size", path.display()));
+        }
         serde_json::from_str(&content)
             .map_err(|e| format!("failed to parse {}: {e}", path.display()))
     }

@@ -368,11 +368,14 @@ dependencies = [
 name = "sailor"
 version = "0.0.1"
 dependencies = [
+ "base64",
  "flate2",
+ "ring",
  "serde",
  "serde_json",
  "tar",
  "ureq",
+ "url",
 ]
 
 [[package]]
