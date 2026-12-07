@@ -1,3 +1,6 @@
+// CLI entry point for sailor: parses subcommands and dispatches package, script, and list actions.
+// Delegates registry resolution and secure tarball installation to the `registry` module.
+
 mod package;
 mod registry;
 mod semver;
@@ -22,14 +25,16 @@ USAGE:
     );
 }
 
+fn dir_name_or_app(cwd: &Path) -> &str {
+    cwd.file_name().and_then(|n| n.to_str()).unwrap_or("app")
+}
+
 fn cmd_init(cwd: &Path) -> Result<(), String> {
     let pkg_path = cwd.join("package.json");
     if pkg_path.exists() {
         return Err("package.json already exists".into());
     }
-    let dir_name = cwd.file_name().and_then(|n| n.to_str()).unwrap_or("app");
-    let pkg = PackageJson::default_for_dir(dir_name);
-    pkg.save(&pkg_path)?;
+    PackageJson::default_for_dir(dir_name_or_app(cwd)).save(&pkg_path)?;
     println!("Created {}", pkg_path.display());
     Ok(())
 }
@@ -39,8 +44,7 @@ fn cmd_install(cwd: &Path, specs: &[String]) -> Result<(), String> {
     let mut pkg = if pkg_path.exists() {
         PackageJson::load(&pkg_path)?
     } else if !specs.is_empty() {
-        let dir_name = cwd.file_name().and_then(|n| n.to_str()).unwrap_or("app");
-        PackageJson::default_for_dir(dir_name)
+        PackageJson::default_for_dir(dir_name_or_app(cwd))
     } else {
         return Err("no package.json found (run `sailor init` first)".into());
     };
@@ -67,28 +71,29 @@ fn cmd_install(cwd: &Path, specs: &[String]) -> Result<(), String> {
         })
         .collect();
 
-    let resolved = registry::install_packages(cwd, &roots)?;
-    for (name, ver) in resolved {
-        let entry = specs
+    for (name, ver) in registry::install_packages(cwd, &roots)? {
+        let range = specs
             .iter()
             .find(|s| registry::parse_spec(s).0 == name)
             .and_then(|s| registry::parse_spec(s).1);
-        let saved_range = match entry {
+        let saved = match range {
             Some(r) if r != "latest" => r.to_string(),
             _ => format!("^{ver}"),
         };
-        pkg.dependencies.insert(name, saved_range);
+        pkg.dependencies.insert(name, saved);
     }
-    pkg.save(&pkg_path)?;
-    Ok(())
+    pkg.save(&pkg_path)
 }
 
 #[cfg(unix)]
 fn shell_escape(arg: &str) -> String {
     if !arg.is_empty()
-        && arg
-            .bytes()
-            .all(|b| matches!(b, b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'_' | b'.' | b'/' | b'-' | b'=' | b'+' | b':'))
+        && arg.bytes().all(|b| {
+            matches!(
+                b,
+                b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'_' | b'.' | b'/' | b'-' | b'=' | b'+' | b':'
+            )
+        })
     {
         return arg.to_string();
     }
@@ -98,7 +103,9 @@ fn shell_escape(arg: &str) -> String {
 #[cfg(windows)]
 fn shell_escape(arg: &str) -> String {
     if !arg.is_empty()
-        && !arg.bytes().any(|b| matches!(b, b' ' | b'\t' | b'"' | b'&' | b'|' | b'<' | b'>' | b'^' | b'%'))
+        && !arg
+            .bytes()
+            .any(|b| matches!(b, b' ' | b'\t' | b'"' | b'&' | b'|' | b'<' | b'>' | b'^' | b'%'))
     {
         return arg.to_string();
     }
@@ -122,23 +129,13 @@ fn cmd_run(cwd: &Path, args: &[String]) -> Result<(), String> {
     let full_cmd = format!("{cmd_str}{extra}");
     println!("> {full_cmd}");
 
-    let bin_dir = cwd.join("node_modules/.bin");
     let current_path = env::var_os("PATH").unwrap_or_default();
-    let mut paths = vec![bin_dir];
-    paths.extend(env::split_paths(&current_path));
+    let paths = std::iter::once(cwd.join("node_modules/.bin")).chain(env::split_paths(&current_path));
     let new_path = env::join_paths(paths).map_err(|e| format!("PATH error: {e}"))?;
 
-    #[cfg(unix)]
-    let status = Command::new("sh")
-        .arg("-c")
-        .arg(&full_cmd)
-        .env("PATH", new_path)
-        .status()
-        .map_err(|e| format!("failed to run script: {e}"))?;
-
-    #[cfg(windows)]
-    let status = Command::new("cmd")
-        .args(["/C", &full_cmd])
+    let (shell, flag) = if cfg!(windows) { ("cmd", "/C") } else { ("sh", "-c") };
+    let status = Command::new(shell)
+        .args([flag, &full_cmd])
         .env("PATH", new_path)
         .status()
         .map_err(|e| format!("failed to run script: {e}"))?;
@@ -150,8 +147,7 @@ fn cmd_run(cwd: &Path, args: &[String]) -> Result<(), String> {
 }
 
 fn print_pkg_entry(dir: &Path, name: &str) {
-    let pkg_file = dir.join("package.json");
-    let ver = PackageJson::load(&pkg_file)
+    let ver = PackageJson::load(&dir.join("package.json"))
         .ok()
         .and_then(|p| p.version)
         .unwrap_or_else(|| "?".into());
@@ -173,18 +169,17 @@ fn cmd_list(cwd: &Path) -> Result<(), String> {
     for entry in entries {
         let name = entry.file_name();
         let name_str = name.to_string_lossy();
-        if name_str.starts_with('.') {
+        let path = entry.path();
+        if name_str.starts_with('.') || !path.is_dir() {
             continue;
         }
-        let path = entry.path();
-        if name_str.starts_with('@') && path.is_dir() {
+        if name_str.starts_with('@') {
             if let Ok(scoped) = fs::read_dir(&path) {
                 for sub in scoped.filter_map(Result::ok) {
-                    let sub_name = format!("{name_str}/{}", sub.file_name().to_string_lossy());
-                    print_pkg_entry(&sub.path(), &sub_name);
+                    print_pkg_entry(&sub.path(), &format!("{name_str}/{}", sub.file_name().to_string_lossy()));
                 }
             }
-        } else if path.is_dir() {
+        } else {
             print_pkg_entry(&path, &name_str);
         }
     }
@@ -203,18 +198,10 @@ fn cmd_remove(cwd: &Path, names: &[String]) -> Result<(), String> {
             return Err(format!("invalid package name '{name}'"));
         }
         pkg.dependencies.remove(name);
-        let dir = cwd.join("node_modules").join(name);
-        if let Ok(meta) = fs::symlink_metadata(&dir) {
-            if meta.file_type().is_symlink() || meta.is_file() {
-                fs::remove_file(&dir).map_err(|e| format!("remove {}: {e}", dir.display()))?;
-            } else {
-                fs::remove_dir_all(&dir).map_err(|e| format!("remove {}: {e}", dir.display()))?;
-            }
-        }
+        registry::remove_path_if_exists(&cwd.join("node_modules").join(name))?;
         println!("- {name}");
     }
-    pkg.save(&pkg_path)?;
-    Ok(())
+    pkg.save(&pkg_path)
 }
 
 fn run() -> Result<(), String> {

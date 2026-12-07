@@ -1,3 +1,6 @@
+// Resolves npm dependencies, verifies tarball integrity, and safely unpacks packages.
+// Enforces HTTPS, SSRF checks, path-traversal guards, size limits, and bin conflict checks.
+
 use crate::package::PackageJson;
 use crate::semver;
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
@@ -34,7 +37,6 @@ fn is_valid_pkg_segment(seg: &str) -> bool {
             .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.'))
 }
 
-/// Validates an npm package name strictly to prevent path traversal, URL injection, or malformed paths.
 pub fn is_valid_pkg_name(name: &str) -> bool {
     if name.is_empty() || name.len() > 214 {
         return false;
@@ -74,7 +76,6 @@ struct DistInfo {
     shasum: Option<String>,
 }
 
-/// Splits a package spec like `lodash@^4.17.0` or `@types/node@20` into `(name, range)`.
 pub fn parse_spec(spec: &str) -> (&str, Option<&str>) {
     if let Some(rest) = spec.strip_prefix('@') {
         if let Some(idx) = rest.find('@') {
@@ -214,8 +215,6 @@ fn decode_hex_sha1(hex: &str) -> Result<[u8; 20], String> {
 
 fn verify_tarball_integrity(bytes: &[u8], dist: &DistInfo) -> Result<(), String> {
     if let Some(integrity) = &dist.integrity {
-        let mut verified = false;
-        let mut saw_supported = false;
         for token in integrity.split_whitespace() {
             let Some((alg, b64)) = token.split_once('-') else {
                 continue;
@@ -226,27 +225,16 @@ fn verify_tarball_integrity(bytes: &[u8], dist: &DistInfo) -> Result<(), String>
                 "sha256" => &digest::SHA256,
                 _ => continue,
             };
-            saw_supported = true;
             let expected = BASE64
                 .decode(b64)
                 .map_err(|e| format!("invalid base64 in integrity '{integrity}': {e}"))?;
             let actual = digest::digest(algorithm, bytes);
             if actual.as_ref() != expected.as_slice() {
-                return Err(format!(
-                    "integrity check failed for {alg}: tarball digest mismatch"
-                ));
+                return Err(format!("integrity check failed for {alg}: tarball digest mismatch"));
             }
-            verified = true;
-            break;
-        }
-        if !saw_supported {
-            return Err(format!(
-                "unsupported integrity algorithm in '{integrity}'"
-            ));
-        }
-        if verified {
             return Ok(());
         }
+        return Err(format!("unsupported integrity algorithm in '{integrity}'"));
     }
 
     if let Some(shasum) = &dist.shasum {
@@ -295,7 +283,6 @@ fn sanitize_tar_rel_path(raw_path: &Path) -> Result<Option<PathBuf>, String> {
     let mut comps = raw_path
         .components()
         .skip_while(|c| matches!(c, Component::CurDir));
-    // Strip the leading `package/` component.
     if comps.next().is_none() {
         return Ok(None);
     }
@@ -324,7 +311,7 @@ fn sanitize_tar_rel_path(raw_path: &Path) -> Result<Option<PathBuf>, String> {
     }
 }
 
-fn remove_path_if_exists(path: &Path) -> Result<(), String> {
+pub fn remove_path_if_exists(path: &Path) -> Result<(), String> {
     match fs::symlink_metadata(path) {
         Ok(meta) => {
             if meta.file_type().is_symlink() || meta.is_file() {
@@ -540,8 +527,6 @@ fn link_bins(pkg_dir: &Path, pkg_name: &str, bin_dir: &Path) -> Result<(), Strin
     Ok(())
 }
 
-/// Installs all `(name, range)` roots and their transitive dependencies into `node_modules/`.
-/// Returns the resolved version for each root package.
 pub fn install_packages(
     root_dir: &Path,
     roots: &[(String, String)],
@@ -719,7 +704,6 @@ mod tests {
         let base = std::env::temp_dir().join(format!("sailor-test-{}", std::process::id()));
         let _ = fs::remove_dir_all(&base);
 
-        // Legitimate archive with setuid bit (0o4755) should strip setuid.
         let dest_ok = base.join("ok");
         let good_tgz = build_targz(&[(
             "package/bin/cli.js",
@@ -739,7 +723,6 @@ mod tests {
             assert_eq!(mode & 0o7777, 0o755);
         }
 
-        // Archive with path traversal should fail and not create dest.
         let dest_bad = base.join("bad");
         let mut bad_tgz = Vec::new();
         {
@@ -793,9 +776,7 @@ mod tests {
         link_bins(&pkg1, "pkg1", &bin_dir).unwrap();
         link_bins(&pkg2, "pkg2", &bin_dir).unwrap();
 
-        // Directory bin "." must not be linked.
         assert!(!bin_dir.join("dirbin").exists());
-        // Existing binary from pkg1 must not be hijacked by pkg2.
         let content = fs::read_to_string(bin_dir.join("mycli")).unwrap();
         assert_eq!(content, "pkg1");
 

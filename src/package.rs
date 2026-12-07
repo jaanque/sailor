@@ -1,3 +1,6 @@
+// Reads, writes, and initializes `package.json` manifests with a size cap.
+// Preserves unknown fields so existing project metadata is not lost.
+
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -7,7 +10,6 @@ use std::path::Path;
 
 const MAX_PACKAGE_JSON_BYTES: u64 = 10 * 1024 * 1024;
 
-/// Minimal representation of `package.json`, preserving any extra fields.
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct PackageJson {
     #[serde(default, skip_serializing_if = "Option::is_none")]

@@ -1,4 +1,6 @@
-/// Minimal semver representation (major.minor.patch).
+// Parses semver versions and resolves npm version ranges (`^`, `~`, comparisons, `||`).
+// Used by the registry resolver to pick the highest matching stable release.
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Version {
     pub major: u64,
@@ -7,17 +9,12 @@ pub struct Version {
 }
 
 impl Version {
-    /// Parses a stable semver string like `1.2.3` or `v1.2.3`.
-    /// Pre-release versions (containing `-`) return `None` unless `allow_prerelease` is true.
     pub fn parse(s: &str, allow_prerelease: bool) -> Option<Self> {
         let s = s.trim().strip_prefix('v').unwrap_or(s.trim());
-        let core = if let Some((c, _)) = s.split_once('-') {
-            if !allow_prerelease {
-                return None;
-            }
-            c
-        } else {
-            s
+        let core = match s.split_once('-') {
+            Some((c, _)) if allow_prerelease => c,
+            Some(_) => return None,
+            None => s,
         };
         let core = core.split_once('+').map_or(core, |(c, _)| c);
         let mut parts = core.split('.');
@@ -27,17 +24,17 @@ impl Version {
         if parts.next().is_some() {
             return None;
         }
-        Some(Self {
-            major,
-            minor,
-            patch,
-        })
+        Some(Self { major, minor, patch })
     }
+}
+
+fn ver(major: u64, minor: u64, patch: u64) -> Version {
+    Version { major, minor, patch }
 }
 
 fn matches_single(cond: &str, v: Version) -> bool {
     let cond = cond.trim();
-    if cond.is_empty() || cond == "*" || cond == "x" || cond == "latest" {
+    if cond.is_empty() || matches!(cond, "*" | "x" | "latest") {
         return true;
     }
 
@@ -46,23 +43,11 @@ fn matches_single(cond: &str, v: Version) -> bool {
             return false;
         };
         let upper = if min.major > 0 {
-            Version {
-                major: min.major + 1,
-                minor: 0,
-                patch: 0,
-            }
+            ver(min.major + 1, 0, 0)
         } else if min.minor > 0 {
-            Version {
-                major: 0,
-                minor: min.minor + 1,
-                patch: 0,
-            }
+            ver(0, min.minor + 1, 0)
         } else {
-            Version {
-                major: 0,
-                minor: 0,
-                patch: min.patch + 1,
-            }
+            ver(0, 0, min.patch + 1)
         };
         return v >= min && v < upper;
     }
@@ -71,38 +56,24 @@ fn matches_single(cond: &str, v: Version) -> bool {
         let Some(min) = Version::parse(rest, true) else {
             return false;
         };
-        let upper = Version {
-            major: min.major,
-            minor: min.minor + 1,
-            patch: 0,
-        };
-        return v >= min && v < upper;
+        return v >= min && v < ver(min.major, min.minor + 1, 0);
     }
 
-    if let Some(rest) = cond.strip_prefix(">=") {
-        return Version::parse(rest, true).is_some_and(|t| v >= t);
-    }
-    if let Some(rest) = cond.strip_prefix("<=") {
-        return Version::parse(rest, true).is_some_and(|t| v <= t);
-    }
-    if let Some(rest) = cond.strip_prefix('>') {
-        return Version::parse(rest, true).is_some_and(|t| v > t);
-    }
-    if let Some(rest) = cond.strip_prefix('<') {
-        return Version::parse(rest, true).is_some_and(|t| v < t);
-    }
-    if let Some(rest) = cond.strip_prefix('=') {
-        return Version::parse(rest, true).is_some_and(|t| v == t);
+    for (op, cmp) in [
+        (">=", (|a, b| a >= b) as fn(Version, Version) -> bool),
+        ("<=", |a, b| a <= b),
+        (">", |a, b| a > b),
+        ("<", |a, b| a < b),
+        ("=", |a, b| a == b),
+    ] {
+        if let Some(rest) = cond.strip_prefix(op) {
+            return Version::parse(rest, true).is_some_and(|t| cmp(v, t));
+        }
     }
 
-    // Handle wildcard ranges like `1.x`, `1.*`, `1.2.x`, `1.2.*`
-    let clean = cond.strip_prefix('v').unwrap_or(cond);
-    let parts: Vec<&str> = clean.split('.').collect();
+    let parts: Vec<&str> = cond.strip_prefix('v').unwrap_or(cond).split('.').collect();
     let is_wild = |s: &str| matches!(s, "x" | "X" | "*");
-    if parts.len() == 2
-        && is_wild(parts[1])
-        && let Ok(major) = parts[0].parse::<u64>()
-    {
+    if parts.len() == 2 && is_wild(parts[1]) && let Ok(major) = parts[0].parse::<u64>() {
         return v.major == major;
     }
     if parts.len() == 3
@@ -132,7 +103,6 @@ fn split_comparators(branch: &str) -> Vec<String> {
     out
 }
 
-/// Checks whether `version_str` satisfies an npm semver `range` (supports `||`, space-separated AND, `^`, `~`, comparisons, `*`).
 pub fn matches(range: &str, version_str: &str) -> bool {
     let range = range.trim();
     if range == version_str.trim() {
@@ -147,7 +117,6 @@ pub fn matches(range: &str, version_str: &str) -> bool {
     })
 }
 
-/// Picks the highest version string from `versions` that satisfies `range`.
 pub fn resolve_best<'a>(versions: impl Iterator<Item = &'a str>, range: &str) -> Option<&'a str> {
     versions
         .filter(|&ver| matches(range, ver))

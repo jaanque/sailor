@@ -6,6 +6,12 @@
   Ultra-minimal Node.js package manager written in Rust.
 </p>
 
+<p align="center">
+  <img src="https://img.shields.io/badge/rust-2024-orange?logo=rust" alt="Rust 2024" />
+  <img src="https://img.shields.io/badge/version-0.0.1-blue" alt="Version 0.0.1" />
+  <a href="https://github.com/jaanque/sailor"><img src="https://img.shields.io/badge/github-jaanque%2Fsailor-181717?logo=github" alt="GitHub" /></a>
+</p>
+
 ## Install
 
 ```bash
