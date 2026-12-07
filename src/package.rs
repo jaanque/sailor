@@ -38,7 +38,10 @@ impl PackageJson {
 
     pub fn default_for_dir(dir_name: &str) -> Self {
         let mut scripts = BTreeMap::new();
-        scripts.insert("test".into(), "echo \"Error: no test specified\" && exit 1".into());
+        scripts.insert(
+            "test".into(),
+            "echo \"Error: no test specified\" && exit 1".into(),
+        );
         Self {
             name: Some(dir_name.to_string()),
             version: Some("1.0.0".into()),

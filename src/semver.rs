@@ -27,7 +27,11 @@ impl Version {
         if parts.next().is_some() {
             return None;
         }
-        Some(Self { major, minor, patch })
+        Some(Self {
+            major,
+            minor,
+            patch,
+        })
     }
 }
 
@@ -42,11 +46,23 @@ fn matches_single(cond: &str, v: Version) -> bool {
             return false;
         };
         let upper = if min.major > 0 {
-            Version { major: min.major + 1, minor: 0, patch: 0 }
+            Version {
+                major: min.major + 1,
+                minor: 0,
+                patch: 0,
+            }
         } else if min.minor > 0 {
-            Version { major: 0, minor: min.minor + 1, patch: 0 }
+            Version {
+                major: 0,
+                minor: min.minor + 1,
+                patch: 0,
+            }
         } else {
-            Version { major: 0, minor: 0, patch: min.patch + 1 }
+            Version {
+                major: 0,
+                minor: 0,
+                patch: min.patch + 1,
+            }
         };
         return v >= min && v < upper;
     }
@@ -55,7 +71,11 @@ fn matches_single(cond: &str, v: Version) -> bool {
         let Some(min) = Version::parse(rest, true) else {
             return false;
         };
-        let upper = Version { major: min.major, minor: min.minor + 1, patch: 0 };
+        let upper = Version {
+            major: min.major,
+            minor: min.minor + 1,
+            patch: 0,
+        };
         return v >= min && v < upper;
     }
 

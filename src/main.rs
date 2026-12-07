@@ -27,10 +27,7 @@ fn cmd_init(cwd: &Path) -> Result<(), String> {
     if pkg_path.exists() {
         return Err("package.json already exists".into());
     }
-    let dir_name = cwd
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("app");
+    let dir_name = cwd.file_name().and_then(|n| n.to_str()).unwrap_or("app");
     let pkg = PackageJson::default_for_dir(dir_name);
     pkg.save(&pkg_path)?;
     println!("Created {}", pkg_path.display());
@@ -179,6 +176,9 @@ fn cmd_remove(cwd: &Path, names: &[String]) -> Result<(), String> {
     let mut pkg = PackageJson::load(&pkg_path)?;
 
     for name in names {
+        if !registry::is_valid_pkg_name(name) {
+            return Err(format!("invalid package name '{name}'"));
+        }
         pkg.dependencies.remove(name);
         let dir = cwd.join("node_modules").join(name);
         if dir.exists() {

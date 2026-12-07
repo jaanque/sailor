@@ -5,11 +5,26 @@ use serde::Deserialize;
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs;
-use std::io::Read;
 use std::path::{Component, Path, PathBuf};
+use std::time::Duration;
 use tar::Archive;
 
 const REGISTRY: &str = "https://registry.npmjs.org";
+
+/// Validates an npm package name to prevent path traversal or malformed URLs.
+pub fn is_valid_pkg_name(name: &str) -> bool {
+    if name.is_empty() || name.contains('\\') || name.contains("..") || name.starts_with('/') {
+        return false;
+    }
+    let parts: Vec<&str> = name.split('/').collect();
+    match parts.as_slice() {
+        [pkg] => !pkg.is_empty() && !pkg.starts_with('.'),
+        [scope, pkg] => {
+            scope.starts_with('@') && scope.len() > 1 && !pkg.is_empty() && !pkg.starts_with('.')
+        }
+        _ => false,
+    }
+}
 
 #[derive(Debug, Deserialize)]
 struct RegistryManifest {
@@ -52,6 +67,9 @@ fn fetch_manifest(
     cache: &mut HashMap<String, RegistryManifest>,
     name: &str,
 ) -> Result<(), String> {
+    if !is_valid_pkg_name(name) {
+        return Err(format!("invalid package name '{name}'"));
+    }
     if cache.contains_key(name) {
         return Ok(());
     }
@@ -86,6 +104,9 @@ fn resolve_version<'a>(
 }
 
 fn extract_tarball(agent: &ureq::Agent, url: &str, dest: &Path) -> Result<(), String> {
+    if !url.starts_with("https://") {
+        return Err(format!("refusing non-HTTPS tarball URL: {url}"));
+    }
     if dest.exists() {
         fs::remove_dir_all(dest).map_err(|e| format!("clean {}: {e}", dest.display()))?;
     }
@@ -95,12 +116,8 @@ fn extract_tarball(agent: &ureq::Agent, url: &str, dest: &Path) -> Result<(), St
         .get(url)
         .call()
         .map_err(|e| format!("download {url} failed: {e}"))?;
-    let mut bytes = Vec::new();
-    resp.into_reader()
-        .read_to_end(&mut bytes)
-        .map_err(|e| format!("read {url} failed: {e}"))?;
 
-    let gz = GzDecoder::new(&bytes[..]);
+    let gz = GzDecoder::new(resp.into_reader());
     let mut archive = Archive::new(gz);
     let entries = archive
         .entries()
@@ -115,9 +132,12 @@ fn extract_tarball(agent: &ureq::Agent, url: &str, dest: &Path) -> Result<(), St
         // Strip the leading `package/` component and guard against path traversal.
         let rel: PathBuf = raw_path.components().skip(1).collect();
         if rel.as_os_str().is_empty()
-            || rel
-                .components()
-                .any(|c| matches!(c, Component::ParentDir | Component::RootDir | Component::Prefix(_)))
+            || rel.components().any(|c| {
+                matches!(
+                    c,
+                    Component::ParentDir | Component::RootDir | Component::Prefix(_)
+                )
+            })
         {
             continue;
         }
@@ -168,9 +188,23 @@ fn link_bins(pkg_dir: &Path, pkg_name: &str, bin_dir: &Path) -> Result<(), Strin
     }
     fs::create_dir_all(bin_dir).map_err(|e| format!("mkdir {}: {e}", bin_dir.display()))?;
 
+    let Ok(canon_pkg_dir) = fs::canonicalize(pkg_dir) else {
+        return Ok(());
+    };
+
     for (cmd, rel) in bins {
+        let mut cmd_components = Path::new(&cmd).components();
+        if !matches!(
+            (cmd_components.next(), cmd_components.next()),
+            (Some(Component::Normal(_)), None)
+        ) {
+            continue;
+        }
         let target = pkg_dir.join(rel.trim_start_matches("./"));
-        if !target.exists() {
+        let Ok(canon_target) = fs::canonicalize(&target) else {
+            continue;
+        };
+        if !canon_target.starts_with(&canon_pkg_dir) {
             continue;
         }
         let link_path = bin_dir.join(&cmd);
@@ -181,14 +215,13 @@ fn link_bins(pkg_dir: &Path, pkg_name: &str, bin_dir: &Path) -> Result<(), Strin
         {
             use std::os::unix::fs::{PermissionsExt, symlink};
             let perms = fs::Permissions::from_mode(0o755);
-            let _ = fs::set_permissions(&target, perms);
-            let abs_target = fs::canonicalize(&target).unwrap_or(target);
-            symlink(&abs_target, &link_path)
+            let _ = fs::set_permissions(&canon_target, perms);
+            symlink(&canon_target, &link_path)
                 .map_err(|e| format!("symlink {}: {e}", link_path.display()))?;
         }
         #[cfg(not(unix))]
         {
-            fs::copy(&target, &link_path)
+            fs::copy(&canon_target, &link_path)
                 .map_err(|e| format!("copy {}: {e}", link_path.display()))?;
         }
     }
@@ -201,7 +234,9 @@ pub fn install_packages(
     root_dir: &Path,
     roots: &[(String, String)],
 ) -> Result<Vec<(String, String)>, String> {
-    let agent = ureq::agent();
+    let agent = ureq::AgentBuilder::new()
+        .timeout(Duration::from_secs(30))
+        .build();
     let mut cache: HashMap<String, RegistryManifest> = HashMap::new();
     let mut queue: VecDeque<(String, String)> = roots.iter().cloned().collect();
     let mut installed: HashSet<String> = HashSet::new();
@@ -226,9 +261,7 @@ pub fn install_packages(
             .collect();
 
         let pkg_dir = node_modules.join(&name);
-        let already_same = pkg_dir
-            .join("package.json")
-            .exists()
+        let already_same = pkg_dir.join("package.json").exists()
             && PackageJson::load(&pkg_dir.join("package.json"))
                 .ok()
                 .and_then(|p| p.version)
@@ -265,6 +298,19 @@ mod tests {
         assert_eq!(parse_spec("lodash"), ("lodash", None));
         assert_eq!(parse_spec("lodash@^4.17.0"), ("lodash", Some("^4.17.0")));
         assert_eq!(parse_spec("@types/node"), ("@types/node", None));
-        assert_eq!(parse_spec("@types/node@20.0.0"), ("@types/node", Some("20.0.0")));
+        assert_eq!(
+            parse_spec("@types/node@20.0.0"),
+            ("@types/node", Some("20.0.0"))
+        );
+    }
+
+    #[test]
+    fn test_valid_pkg_name() {
+        assert!(is_valid_pkg_name("express"));
+        assert!(is_valid_pkg_name("@types/node"));
+        assert!(!is_valid_pkg_name("../etc"));
+        assert!(!is_valid_pkg_name("/etc/passwd"));
+        assert!(!is_valid_pkg_name(".hidden"));
+        assert!(!is_valid_pkg_name("@scope/a/b"));
     }
 }
