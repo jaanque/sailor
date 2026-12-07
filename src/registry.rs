@@ -14,8 +14,8 @@ use serde::Deserialize;
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::env;
-use std::fs::{self, OpenOptions};
-use std::io::{self, Cursor, Read};
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -226,10 +226,12 @@ pub fn fetch_manifest_uncached(
         return Err(format!("invalid package name '{name}'"));
     }
     let registry = options.config.registry_for_pkg(name);
-    if let Some(cached) = options.cache.get_manifest(registry, name, options.offline)
-        && let Ok(manifest) = serde_json::from_slice::<RegistryManifest>(&cached)
-    {
-        return Ok(manifest);
+    if let Some(cached) = options.cache.get_manifest(registry, name, options.offline) {
+        let parsed = serde_json::from_slice::<RegistryManifest>(&cached);
+        drop(cached);
+        if let Ok(manifest) = parsed {
+            return Ok(manifest);
+        }
     }
     if options.offline {
         return Err(format!("package '{name}' not found in offline cache"));
@@ -251,10 +253,8 @@ pub fn fetch_manifest_uncached(
     if body.len() as u64 > MAX_MANIFEST_BYTES {
         return Err(format!("manifest from {url} exceeds maximum allowed size"));
     }
-    let manifest: RegistryManifest =
-        serde_json::from_slice(&body).map_err(|e| format!("invalid JSON from {url}: {e}"))?;
     options.cache.put_manifest(registry, name, &body);
-    Ok(manifest)
+    serde_json::from_slice(&body).map_err(|e| format!("invalid JSON from {url}: {e}"))
 }
 
 fn prefetch_manifests(
@@ -402,7 +402,7 @@ fn decode_hex_sha1(hex: &str) -> Result<[u8; 20], String> {
     Ok(out)
 }
 
-fn verify_tarball_integrity(bytes: &[u8], dist: &DistInfo) -> Result<(), String> {
+fn select_integrity_spec(dist: &DistInfo) -> Result<(&'static digest::Algorithm, Vec<u8>, &'static str), String> {
     if let Some(integrity) = &dist.integrity {
         for token in integrity.split_whitespace() {
             let Some((alg, b64)) = token.split_once('-') else {
@@ -417,35 +417,66 @@ fn verify_tarball_integrity(bytes: &[u8], dist: &DistInfo) -> Result<(), String>
             let expected = BASE64
                 .decode(b64)
                 .map_err(|e| format!("invalid base64 in integrity '{integrity}': {e}"))?;
-            let actual = digest::digest(algorithm, bytes);
-            if actual.as_ref() != expected.as_slice() {
-                return Err(format!(
-                    "integrity check failed for {alg}: tarball digest mismatch"
-                ));
-            }
-            return Ok(());
+            let label = match alg {
+                "sha512" => "sha512",
+                "sha384" => "sha384",
+                _ => "sha256",
+            };
+            return Ok((algorithm, expected, label));
         }
         return Err(format!("unsupported integrity algorithm in '{integrity}'"));
     }
 
     if let Some(shasum) = &dist.shasum {
         let expected = decode_hex_sha1(shasum)?;
-        let actual = digest::digest(&digest::SHA1_FOR_LEGACY_USE_ONLY, bytes);
-        if actual.as_ref() != expected.as_slice() {
-            return Err("shasum check failed: tarball SHA-1 mismatch".into());
-        }
-        return Ok(());
+        return Ok((&digest::SHA1_FOR_LEGACY_USE_ONLY, expected.to_vec(), "sha1"));
     }
 
     Err("refusing package without dist.integrity or dist.shasum".into())
 }
 
-fn download_tarball(
+#[cfg(test)]
+fn verify_tarball_integrity(bytes: &[u8], dist: &DistInfo) -> Result<(), String> {
+    let (algorithm, expected, label) = select_integrity_spec(dist)?;
+    let actual = digest::digest(algorithm, bytes);
+    if actual.as_ref() != expected.as_slice() {
+        return Err(format!("integrity check failed for {label}: tarball digest mismatch"));
+    }
+    Ok(())
+}
+
+fn verify_tarball_reader<R: Read>(mut reader: R, dist: &DistInfo) -> Result<(), String> {
+    let (algorithm, expected, label) = select_integrity_spec(dist)?;
+    let mut ctx = digest::Context::new(algorithm);
+    let mut buf = [0u8; 32 * 1024];
+    loop {
+        let n = reader
+            .read(&mut buf)
+            .map_err(|e| format!("read tarball for verification failed: {e}"))?;
+        if n == 0 {
+            break;
+        }
+        ctx.update(&buf[..n]);
+    }
+    let actual = ctx.finish();
+    if actual.as_ref() != expected.as_slice() {
+        return Err(format!(
+            "integrity check failed for {label}: tarball digest mismatch"
+        ));
+    }
+    Ok(())
+}
+
+/// Streams a tarball from HTTPS into `dest_file` while computing and verifying its digest
+/// in a fixed 32 KB buffer, avoiding buffering the entire archive in RAM.
+fn download_and_verify_tarball_to_file(
     agent: &ureq::Agent,
-    raw_url: &str,
+    dist: &DistInfo,
+    dest_file: &Path,
     options: &InstallOptions,
-) -> Result<Vec<u8>, String> {
-    let mut current = validate_tarball_url(raw_url)?;
+) -> Result<(), String> {
+    let (algorithm, expected, label) = select_integrity_spec(dist)?;
+    let mut current = validate_tarball_url(&dist.tarball)?;
     for _ in 0..=MAX_REDIRECTS {
         let mut req = agent.get(current.as_str());
         if let Some(token) = options.config.auth_token_for_url(current.as_str()) {
@@ -464,17 +495,44 @@ fn download_tarball(
             current = validate_tarball_url(next.as_str())?;
             continue;
         }
-        let mut bytes = Vec::new();
-        resp.into_reader()
-            .take(MAX_TARBALL_BYTES + 1)
-            .read_to_end(&mut bytes)
-            .map_err(|e| format!("read tarball {current} failed: {e}"))?;
-        if bytes.len() as u64 > MAX_TARBALL_BYTES {
-            return Err(format!("tarball {current} exceeds maximum allowed size"));
+
+        let file = File::create(dest_file)
+            .map_err(|e| format!("create {}: {e}", dest_file.display()))?;
+        let mut writer = BufWriter::new(file);
+        let mut reader = resp.into_reader().take(MAX_TARBALL_BYTES + 1);
+        let mut ctx = digest::Context::new(algorithm);
+        let mut buf = [0u8; 32 * 1024];
+        let mut total: u64 = 0;
+
+        loop {
+            let n = reader
+                .read(&mut buf)
+                .map_err(|e| format!("read tarball {current} failed: {e}"))?;
+            if n == 0 {
+                break;
+            }
+            total = total.saturating_add(n as u64);
+            if total > MAX_TARBALL_BYTES {
+                return Err(format!("tarball {current} exceeds maximum allowed size"));
+            }
+            ctx.update(&buf[..n]);
+            writer
+                .write_all(&buf[..n])
+                .map_err(|e| format!("write {}: {e}", dest_file.display()))?;
         }
-        return Ok(bytes);
+        writer
+            .flush()
+            .map_err(|e| format!("flush {}: {e}", dest_file.display()))?;
+
+        let actual = ctx.finish();
+        if actual.as_ref() != expected.as_slice() {
+            return Err(format!(
+                "integrity check failed for {label}: tarball digest mismatch"
+            ));
+        }
+        return Ok(());
     }
-    Err(format!("too many redirects downloading {raw_url}"))
+    Err(format!("too many redirects downloading {}", dist.tarball))
 }
 
 fn sanitize_tar_rel_path(raw_path: &Path) -> Result<Option<PathBuf>, String> {
@@ -535,7 +593,7 @@ fn unpack_tarball_bytes(bytes: &[u8], dest: &Path) -> Result<(), String> {
     remove_path_if_exists(&tmp_dir)?;
     fs::create_dir_all(&tmp_dir).map_err(|e| format!("mkdir {}: {e}", tmp_dir.display()))?;
 
-    let result = unpack_into_dir(bytes, &tmp_dir);
+    let result = unpack_into_dir(io::Cursor::new(bytes), &tmp_dir);
     if result.is_err() {
         let _ = fs::remove_dir_all(&tmp_dir);
         return result;
@@ -549,8 +607,8 @@ fn unpack_tarball_bytes(bytes: &[u8], dest: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn unpack_into_dir(bytes: &[u8], tmp_dir: &Path) -> Result<(), String> {
-    let gz = GzDecoder::new(Cursor::new(bytes));
+fn unpack_into_dir<R: Read>(reader: R, tmp_dir: &Path) -> Result<(), String> {
+    let gz = GzDecoder::new(reader);
     let mut archive = Archive::new(gz);
     let entries = archive
         .entries()
@@ -622,7 +680,7 @@ fn unpack_into_dir(bytes: &[u8], tmp_dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn populate_store(bytes: &[u8], store_dir: &Path) -> Result<(), String> {
+fn populate_store_from_reader<R: Read>(reader: R, store_dir: &Path) -> Result<(), String> {
     if store_dir.join(".sailor-ready").exists() {
         return Ok(());
     }
@@ -636,7 +694,7 @@ fn populate_store(bytes: &[u8], store_dir: &Path) -> Result<(), String> {
     remove_path_if_exists(&tmp_dir)?;
     fs::create_dir_all(&tmp_dir).map_err(|e| format!("mkdir {}: {e}", tmp_dir.display()))?;
 
-    if let Err(e) = unpack_into_dir(bytes, &tmp_dir) {
+    if let Err(e) = unpack_into_dir(reader, &tmp_dir) {
         let _ = fs::remove_dir_all(&tmp_dir);
         return Err(e);
     }
@@ -669,22 +727,29 @@ fn fetch_and_extract_tarball(
 
     let store_dir = options.cache.store_dir(cache_key);
     if !store_dir.join(".sailor-ready").exists() {
-        let bytes = if let Some(cached) = options.cache.get_tarball(cache_key)
-            && verify_tarball_integrity(&cached, dist).is_ok()
-        {
-            cached
+        if let Some(tgz_path) = options.cache.tarball_path_if_exists(cache_key) {
+            let f1 = File::open(&tgz_path)
+                .map_err(|e| format!("open {}: {e}", tgz_path.display()))?;
+            if verify_tarball_reader(BufReader::new(f1), dist).is_ok() {
+                let f2 = File::open(&tgz_path)
+                    .map_err(|e| format!("open {}: {e}", tgz_path.display()))?;
+                populate_store_from_reader(BufReader::new(f2), &store_dir)?;
+            } else if options.offline {
+                return Err(format!(
+                    "cached tarball {} failed integrity check",
+                    dist.tarball
+                ));
+            } else {
+                download_stream_to_store(agent, dist, &store_dir, options)?;
+            }
         } else if options.offline {
             return Err(format!(
                 "tarball {} not found in offline cache",
                 dist.tarball
             ));
         } else {
-            let downloaded = download_tarball(agent, &dist.tarball, options)?;
-            verify_tarball_integrity(&downloaded, dist)?;
-            options.cache.put_tarball(cache_key, &downloaded);
-            downloaded
-        };
-        populate_store(&bytes, &store_dir)?;
+            download_stream_to_store(agent, dist, &store_dir, options)?;
+        }
     }
 
     if use_dir_symlink {
@@ -692,6 +757,29 @@ fn fetch_and_extract_tarball(
     } else {
         crate::cache::materialize_from_store(&store_dir, dest)
     }
+}
+
+fn download_stream_to_store(
+    agent: &ureq::Agent,
+    dist: &DistInfo,
+    store_dir: &Path,
+    options: &InstallOptions,
+) -> Result<(), String> {
+    let parent = store_dir
+        .parent()
+        .ok_or_else(|| format!("invalid store path: {}", store_dir.display()))?;
+    fs::create_dir_all(parent).map_err(|e| format!("mkdir {}: {e}", parent.display()))?;
+    let tmp_id = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tmp_tgz = parent.join(format!(".dl-{}-{tmp_id}.tgz.tmp", std::process::id()));
+
+    let res = (|| {
+        download_and_verify_tarball_to_file(agent, dist, &tmp_tgz, options)?;
+        let f = File::open(&tmp_tgz).map_err(|e| format!("open {}: {e}", tmp_tgz.display()))?;
+        populate_store_from_reader(BufReader::new(f), store_dir)
+    })();
+
+    let _ = fs::remove_file(&tmp_tgz);
+    res
 }
 
 fn is_safe_bin_name(cmd: &str) -> bool {
@@ -1359,9 +1447,13 @@ pub fn check_outdated(
     let mut out = Vec::new();
     for (alias, spec, dep_type) in deps {
         let (real_name, range) = parse_dep_spec(&alias, &spec);
+        let fetched;
         let manifest = match manifests.get(&real_name) {
-            Some(m) => m.clone(),
-            None => fetch_manifest_uncached(&agent, &real_name, options)?,
+            Some(m) => m,
+            None => {
+                fetched = fetch_manifest_uncached(&agent, &real_name, options)?;
+                &fetched
+            }
         };
         let wanted = resolve_version(&manifest, Some(&range))
             .map(|v| v.version.clone())

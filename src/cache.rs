@@ -69,14 +69,15 @@ impl DiskCache {
         }
     }
 
-    pub fn get_tarball(&self, key: &str) -> Option<Vec<u8>> {
+    pub fn tarball_path_if_exists(&self, key: &str) -> Option<PathBuf> {
         let path = self
             .root
             .join("tarballs")
             .join(format!("{}.tgz", hex_key(key)));
-        fs::read(&path).ok()
+        path.exists().then_some(path)
     }
 
+    #[cfg(test)]
     pub fn put_tarball(&self, key: &str, bytes: &[u8]) {
         let dir = self.root.join("tarballs");
         if fs::create_dir_all(&dir).is_ok() {
