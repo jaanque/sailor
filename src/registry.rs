@@ -17,7 +17,7 @@ use std::fs::{self, OpenOptions};
 use std::io::{self, Cursor, Read};
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 use tar::{Archive, EntryType};
 use url::{Host, Url};
@@ -273,23 +273,36 @@ fn prefetch_manifests(
         return;
     }
 
-    for chunk in missing.chunks(CONCURRENCY) {
-        let results: Vec<(String, Result<RegistryManifest, String>)> = std::thread::scope(|s| {
-            let handles: Vec<_> = chunk
-                .iter()
-                .map(|name| {
-                    s.spawn(move || {
+    let next_idx = AtomicUsize::new(0);
+    let worker_count = CONCURRENCY.min(missing.len());
+    let results: Vec<(String, Result<RegistryManifest, String>)> = std::thread::scope(|s| {
+        let handles: Vec<_> = (0..worker_count)
+            .map(|_| {
+                let next_ref = &next_idx;
+                let missing_ref = &missing;
+                s.spawn(move || {
+                    let mut local = Vec::new();
+                    loop {
+                        let i = next_ref.fetch_add(1, Ordering::Relaxed);
+                        if i >= missing_ref.len() {
+                            break;
+                        }
+                        let name = &missing_ref[i];
                         let res = fetch_manifest_uncached(agent, name, options);
-                        (name.clone(), res)
-                    })
+                        local.push((name.clone(), res));
+                    }
+                    local
                 })
-                .collect();
-            handles.into_iter().map(|h| h.join().unwrap()).collect()
-        });
-        for (name, res) in results {
-            if let Ok(m) = res {
-                cache.insert(name, m);
-            }
+            })
+            .collect();
+        handles
+            .into_iter()
+            .flat_map(|h| h.join().unwrap())
+            .collect()
+    });
+    for (name, res) in results {
+        if let Ok(m) = res {
+            cache.insert(name, m);
         }
     }
 }
@@ -509,6 +522,7 @@ pub fn remove_path_if_exists(path: &Path) -> Result<(), String> {
     }
 }
 
+#[cfg(test)]
 fn unpack_tarball_bytes(bytes: &[u8], dest: &Path) -> Result<(), String> {
     let parent = dest
         .parent()
@@ -607,11 +621,44 @@ fn unpack_into_dir(bytes: &[u8], tmp_dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
+fn populate_store(bytes: &[u8], store_dir: &Path) -> Result<(), String> {
+    if store_dir.join(".sailor-ready").exists() {
+        return Ok(());
+    }
+    let parent = store_dir
+        .parent()
+        .ok_or_else(|| format!("invalid store path: {}", store_dir.display()))?;
+    fs::create_dir_all(parent).map_err(|e| format!("mkdir {}: {e}", parent.display()))?;
+
+    let tmp_id = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tmp_dir = parent.join(format!(".store-tmp-{}-{tmp_id}", std::process::id()));
+    remove_path_if_exists(&tmp_dir)?;
+    fs::create_dir_all(&tmp_dir).map_err(|e| format!("mkdir {}: {e}", tmp_dir.display()))?;
+
+    if let Err(e) = unpack_into_dir(bytes, &tmp_dir) {
+        let _ = fs::remove_dir_all(&tmp_dir);
+        return Err(e);
+    }
+    if let Err(e) = fs::write(tmp_dir.join(".sailor-ready"), b"") {
+        let _ = fs::remove_dir_all(&tmp_dir);
+        return Err(format!("mark store ready: {e}"));
+    }
+
+    if let Err(e) = fs::rename(&tmp_dir, store_dir) {
+        let _ = fs::remove_dir_all(&tmp_dir);
+        if !store_dir.join(".sailor-ready").exists() {
+            return Err(format!("populate store {}: {e}", store_dir.display()));
+        }
+    }
+    Ok(())
+}
+
 fn fetch_and_extract_tarball(
     agent: &ureq::Agent,
     dist: &DistInfo,
     dest: &Path,
     options: &InstallOptions,
+    use_dir_symlink: bool,
 ) -> Result<(), String> {
     let cache_key = dist
         .integrity
@@ -619,19 +666,31 @@ fn fetch_and_extract_tarball(
         .or(dist.shasum.as_deref())
         .unwrap_or(dist.tarball.as_str());
 
-    if let Some(cached) = options.cache.get_tarball(cache_key)
-        && verify_tarball_integrity(&cached, dist).is_ok()
-    {
-        return unpack_tarball_bytes(&cached, dest);
-    }
-    if options.offline {
-        return Err(format!("tarball {} not found in offline cache", dist.tarball));
+    let store_dir = options.cache.store_dir(cache_key);
+    if !store_dir.join(".sailor-ready").exists() {
+        let bytes = if let Some(cached) = options.cache.get_tarball(cache_key)
+            && verify_tarball_integrity(&cached, dist).is_ok()
+        {
+            cached
+        } else if options.offline {
+            return Err(format!(
+                "tarball {} not found in offline cache",
+                dist.tarball
+            ));
+        } else {
+            let downloaded = download_tarball(agent, &dist.tarball, options)?;
+            verify_tarball_integrity(&downloaded, dist)?;
+            options.cache.put_tarball(cache_key, &downloaded);
+            downloaded
+        };
+        populate_store(&bytes, &store_dir)?;
     }
 
-    let bytes = download_tarball(agent, &dist.tarball, options)?;
-    verify_tarball_integrity(&bytes, dist)?;
-    options.cache.put_tarball(cache_key, &bytes);
-    unpack_tarball_bytes(&bytes, dest)
+    if use_dir_symlink {
+        crate::cache::link_dir_to_store(&store_dir, dest)
+    } else {
+        crate::cache::materialize_from_store(&store_dir, dest)
+    }
 }
 
 fn is_safe_bin_name(cmd: &str) -> bool {
@@ -722,7 +781,8 @@ fn link_bins(pkg_dir: &Path, pkg_name: &str, bin_dir: &Path) -> Result<(), Strin
             use std::os::unix::fs::{PermissionsExt, symlink};
             let perms = fs::Permissions::from_mode(0o755);
             let _ = fs::set_permissions(&canon_target, perms);
-            symlink(&canon_target, &link_path)
+            let link_target = pkg_dir.join(rel_trimmed);
+            symlink(&link_target, &link_path)
                 .map_err(|e| format!("symlink {}: {e}", link_path.display()))?;
         }
         #[cfg(not(unix))]
@@ -1036,6 +1096,15 @@ pub fn resolve_and_install(
         }
     }
 
+    // Identify packages that host nested `node_modules/` children due to version conflicts;
+    // all other packages can be linked as a single directory symlink to the central store.
+    let mut parents_with_nested: HashSet<String> = HashSet::new();
+    for rel_path in lock_packages.keys() {
+        if let Some((parent, _)) = rel_path.rsplit_once("/node_modules/") {
+            parents_with_nested.insert(parent.to_string());
+        }
+    }
+
     // Concurrent download + verify + unpack, grouped by nesting depth so parent directories
     // are always finalized before nested `node_modules/` children are unpacked into them.
     let mut by_depth: BTreeMap<usize, Vec<(String, LockedPackage, PathBuf)>> = BTreeMap::new();
@@ -1044,46 +1113,68 @@ pub fn resolve_and_install(
         by_depth.entry(depth).or_default().push(item);
     }
 
+    let parents_ref = &parents_with_nested;
     let mut newly_installed: Vec<(String, PathBuf)> = Vec::new();
     for (_depth, level_items) in by_depth {
-        for chunk in level_items.chunks(CONCURRENCY) {
-            let results: Vec<(String, PathBuf, bool, Result<(), String>)> =
-                std::thread::scope(|s| {
-                    let handles: Vec<_> = chunk
-                        .iter()
-                        .map(|(rel_path, locked, dest)| {
-                            let agent_ref = &agent;
-                            s.spawn(move || {
-                                let dist = DistInfo {
-                                    tarball: locked.resolved.clone(),
-                                    integrity: locked.integrity.clone(),
-                                    shasum: locked.shasum.clone(),
-                                };
-                                let res =
-                                    fetch_and_extract_tarball(agent_ref, &dist, dest, options);
-                                (rel_path.clone(), dest.clone(), locked.optional, res)
-                            })
-                        })
-                        .collect();
-                    handles.into_iter().map(|h| h.join().unwrap()).collect()
-                });
+        if level_items.is_empty() {
+            continue;
+        }
+        let next_idx = AtomicUsize::new(0);
+        let worker_count = CONCURRENCY.min(level_items.len());
+        let results: Vec<(String, PathBuf, bool, Result<(), String>)> = std::thread::scope(|s| {
+            let handles: Vec<_> = (0..worker_count)
+                .map(|_| {
+                    let agent_ref = &agent;
+                    let next_ref = &next_idx;
+                    let items_ref = &level_items;
+                    s.spawn(move || {
+                        let mut local = Vec::new();
+                        loop {
+                            let i = next_ref.fetch_add(1, Ordering::Relaxed);
+                            if i >= items_ref.len() {
+                                break;
+                            }
+                            let (rel_path, locked, dest) = &items_ref[i];
+                            let dist = DistInfo {
+                                tarball: locked.resolved.clone(),
+                                integrity: locked.integrity.clone(),
+                                shasum: locked.shasum.clone(),
+                            };
+                            let use_symlink = !parents_ref.contains(rel_path);
+                            let res = fetch_and_extract_tarball(
+                                agent_ref,
+                                &dist,
+                                dest,
+                                options,
+                                use_symlink,
+                            );
+                            local.push((rel_path.clone(), dest.clone(), locked.optional, res));
+                        }
+                        local
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .flat_map(|h| h.join().unwrap())
+                .collect()
+        });
 
-            for (rel_path, dest, is_opt, res) in results {
-                match res {
-                    Ok(()) => {
-                        if !options.quiet {
-                            let ver = &lock_packages[&rel_path].version;
-                            println!("+ {rel_path}@{ver}");
-                        }
-                        newly_installed.push((rel_path, dest));
+        for (rel_path, dest, is_opt, res) in results {
+            match res {
+                Ok(()) => {
+                    if !options.quiet {
+                        let ver = &lock_packages[&rel_path].version;
+                        println!("+ {rel_path}@{ver}");
                     }
-                    Err(e) if is_opt => {
-                        if options.verbose {
-                            eprintln!("warning: optional install failed for {rel_path}: {e}");
-                        }
-                    }
-                    Err(e) => return Err(e),
+                    newly_installed.push((rel_path, dest));
                 }
+                Err(e) if is_opt => {
+                    if options.verbose {
+                        eprintln!("warning: optional install failed for {rel_path}: {e}");
+                    }
+                }
+                Err(e) => return Err(e),
             }
         }
     }
@@ -1599,6 +1690,24 @@ mod tests {
         assert_eq!(res.len(), 2);
 
         // Verify conflict nesting: shared@1.2.0 at root, shared@2.1.0 nested under pkg-b
+        assert!(
+            fs::symlink_metadata(proj.join("node_modules/pkg-a"))
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert!(
+            fs::symlink_metadata(proj.join("node_modules/shared"))
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert!(
+            fs::symlink_metadata(proj.join("node_modules/pkg-b/node_modules/shared"))
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
         let root_shared = PackageJson::load(&proj.join("node_modules/shared/package.json")).unwrap();
         assert_eq!(root_shared.version.as_deref(), Some("1.2.0"));
         let nested_shared =

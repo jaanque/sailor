@@ -344,6 +344,7 @@ fn run_shell_command(cwd: &Path, full_cmd: &str) -> Result<(), String> {
         .args([flag, full_cmd])
         .current_dir(cwd)
         .env("PATH", new_path)
+        .env("NODE_PRESERVE_SYMLINKS", "1")
         .status()
         .map_err(|e| format!("failed to run script: {e}"))?;
 
@@ -391,6 +392,7 @@ fn cmd_exec(cwd: &Path, args: &[String]) -> Result<(), String> {
         .args(&args[1..])
         .current_dir(cwd)
         .env("PATH", new_path)
+        .env("NODE_PRESERVE_SYMLINKS", "1")
         .status()
         .map_err(|e| format!("failed to execute '{cmd}': {e}"))?;
 
