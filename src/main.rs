@@ -7,6 +7,7 @@ mod lockfile;
 mod package;
 mod registry;
 mod semver;
+mod ui;
 
 use lockfile::{LOCKFILE_NAME, Lockfile};
 use package::PackageJson;
@@ -22,12 +23,12 @@ const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 fn print_help() {
     println!(
-        "sailor {VERSION} - ultra-minimal npm in Rust
+        "{} {} — {}
 
-USAGE:
+{}
   sailor init                       Create a minimal package.json
   sailor add <pkg[@ver]...>         Add and install packages into node_modules
-  sailor install [pkg[@ver]...]     Install dependencies (aliases: i)
+  sailor install [pkg[@ver]...]     Install dependencies (alias: i)
   sailor update [pkg...]            Update packages to latest matching versions (alias: upgrade)
   sailor remove <pkg...>            Remove packages and prune orphans (aliases: rm, uninstall)
   sailor run <script> [args...]     Run a script (with pre/post hooks) from package.json
@@ -37,7 +38,7 @@ USAGE:
   sailor info <pkg[@ver]>           Show registry metadata for a package (alias: view)
   sailor why <pkg>                  Show why a package is installed (via sailor.lock)
 
-FLAGS:
+{}
   -D, --save-dev                    Save added packages to devDependencies
   -O, --save-optional               Save added packages to optionalDependencies
       --production, --omit=dev      Skip devDependencies during install
@@ -49,7 +50,12 @@ FLAGS:
       --json                        JSON output for `list` and `outdated`
   -q, --quiet                       Suppress non-error output
   -v, --verbose                     Verbose warnings
-  -V, --version                     Print sailor version"
+  -V, --version                     Print sailor version",
+        ui::bold_cyan("⚓ sailor"),
+        ui::dim(&format!("v{VERSION}")),
+        ui::dim("fast, central-store Node.js package manager in Rust"),
+        ui::bold("USAGE:"),
+        ui::bold("FLAGS:")
     );
 }
 
@@ -176,7 +182,11 @@ fn cmd_init(cwd: &Path) -> Result<(), String> {
         return Err("package.json already exists".into());
     }
     PackageJson::default_for_dir(dir_name_or_app(cwd)).save(&pkg_path)?;
-    println!("Created {}", pkg_path.display());
+    println!(
+        "{} Dropped anchor: created {}",
+        ui::bold_cyan("⚓"),
+        ui::cyan(&pkg_path.display().to_string())
+    );
     Ok(())
 }
 
@@ -198,16 +208,21 @@ fn cmd_install(cwd: &Path, args: &[String]) -> Result<(), String> {
         let roots = collect_roots_from_pkg(&pkg, flags.production);
         if roots.is_empty() {
             if !flags.quiet {
-                println!("No dependencies to install.");
+                println!(
+                    "{} {}",
+                    ui::cyan("⛵"),
+                    ui::dim("Calm seas — no dependencies to install.")
+                );
             }
             return Ok(());
         }
         let resolved = registry::resolve_and_install(cwd, &roots, false, &options)?;
         if !flags.quiet {
             println!(
-                "Installed {} root package(s) in {:.2}s.",
-                resolved.len(),
-                started.elapsed().as_secs_f64()
+                "{} Docked {} root package(s) in {}",
+                ui::bold_cyan("⚓"),
+                ui::bold(&resolved.len().to_string()),
+                ui::cyan(&format!("{:.2}s", started.elapsed().as_secs_f64()))
             );
         }
         return Ok(());
@@ -254,8 +269,10 @@ fn cmd_install(cwd: &Path, args: &[String]) -> Result<(), String> {
 
     if !flags.quiet {
         println!(
-            "Done in {:.2}s.",
-            started.elapsed().as_secs_f64()
+            "{} Smooth sailing — {} package(s) ready in {}",
+            ui::bold_cyan("⛵"),
+            ui::bold(&resolved.len().to_string()),
+            ui::cyan(&format!("{:.2}s", started.elapsed().as_secs_f64()))
         );
     }
     Ok(())
@@ -287,16 +304,17 @@ fn cmd_update(cwd: &Path, args: &[String]) -> Result<(), String> {
     }
 
     if roots.is_empty() {
-        println!("No dependencies to update.");
+        println!("{} {}", ui::cyan("⛵"), ui::dim("No dependencies to update."));
         return Ok(());
     }
 
     let resolved = registry::resolve_and_install(cwd, &roots, true, &options)?;
     if !flags.quiet {
         println!(
-            "Updated {} root package(s) in {:.2}s.",
-            resolved.len(),
-            started.elapsed().as_secs_f64()
+            "{} Charted & updated {} root package(s) in {}",
+            ui::bold_cyan("⚓"),
+            ui::bold(&resolved.len().to_string()),
+            ui::cyan(&format!("{:.2}s", started.elapsed().as_secs_f64()))
         );
     }
     Ok(())
@@ -330,7 +348,7 @@ fn shell_escape(arg: &str) -> String {
 }
 
 fn run_shell_command(cwd: &Path, full_cmd: &str) -> Result<(), String> {
-    println!("> {full_cmd}");
+    println!("{} {}", ui::bold_cyan("⛵ >"), ui::dim(full_cmd));
     let current_path = env::var_os("PATH").unwrap_or_default();
     let paths = std::iter::once(cwd.join("node_modules/.bin")).chain(env::split_paths(&current_path));
     let new_path = env::join_paths(paths).map_err(|e| format!("PATH error: {e}"))?;
@@ -420,17 +438,30 @@ fn print_tree_node(
         "├── "
     };
     let Some(locked) = lock.packages.get(rel_path) else {
-        println!("{prefix}{connector}{alias} (missing)");
+        println!(
+            "{}{}{} {}",
+            ui::dim(prefix),
+            ui::dim(connector),
+            alias,
+            ui::red("(missing)")
+        );
         return;
     };
     let tag = if locked.dev {
-        " (dev)"
+        ui::dim(" (dev)")
     } else if locked.optional {
-        " (optional)"
+        ui::yellow(" (optional)")
     } else {
-        ""
+        String::new()
     };
-    println!("{prefix}{connector}{alias}@{}{tag}", locked.version);
+    println!(
+        "{}{}{}{}{}",
+        ui::dim(prefix),
+        ui::dim(connector),
+        ui::bold(alias),
+        ui::cyan(&format!("@{}", locked.version)),
+        tag
+    );
 
     if depth >= max_depth || !visited.insert(rel_path.to_string()) {
         return;
@@ -487,7 +518,12 @@ fn cmd_list(cwd: &Path, args: &[String]) -> Result<(), String> {
 
         let root_name = pkg.name.as_deref().unwrap_or("app");
         let root_ver = pkg.version.as_deref().unwrap_or("0.0.0");
-        println!("{root_name}@{root_ver}");
+        println!(
+            "{} {}{}",
+            ui::bold_cyan("⚓"),
+            ui::bold(root_name),
+            ui::cyan(&format!("@{root_ver}"))
+        );
 
         let roots: Vec<String> = pkg
             .dependencies
@@ -569,13 +605,17 @@ fn cmd_remove(cwd: &Path, args: &[String]) -> Result<(), String> {
         pkg.dev_dependencies.remove(name);
         pkg.optional_dependencies.remove(name);
         registry::remove_path_if_exists(&cwd.join("node_modules").join(name))?;
-        println!("- {name}");
+        println!("  {} {}", ui::red("✕"), name);
     }
     pkg.save(&pkg_path)?;
 
     let pruned = registry::prune_orphans(cwd, &pkg)?;
     if !flags.quiet && !pruned.is_empty() {
-        println!("Pruned {} orphan package(s).", pruned.len());
+        println!(
+            "{} Cast off {} orphan package(s).",
+            ui::bold_cyan("⚓"),
+            ui::bold(&pruned.len().to_string())
+        );
     }
     Ok(())
 }
@@ -607,18 +647,29 @@ fn cmd_outdated(cwd: &Path, args: &[String]) -> Result<(), String> {
     }
 
     if entries.is_empty() {
-        println!("All dependencies are up to date.");
+        println!(
+            "{} {}",
+            ui::bold_cyan("⛵"),
+            ui::green("Shipshape! All dependencies are up to date.")
+        );
         return Ok(());
     }
 
     println!(
-        "{:<24} {:<12} {:<12} {:<12} {}",
-        "Package", "Current", "Wanted", "Latest", "Location"
+        "{}",
+        ui::bold(&format!(
+            "{:<24} {:<12} {:<12} {:<12} {}",
+            "Package", "Current", "Wanted", "Latest", "Location"
+        ))
     );
     for e in entries {
         println!(
             "{:<24} {:<12} {:<12} {:<12} {}",
-            e.name, e.current, e.wanted, e.latest, e.dep_type
+            ui::bold(&e.name),
+            ui::red(&e.current),
+            ui::yellow(&e.wanted),
+            ui::cyan(&e.latest),
+            ui::dim(e.dep_type)
         );
     }
     Ok(())
@@ -638,23 +689,28 @@ fn cmd_info(cwd: &Path, args: &[String]) -> Result<(), String> {
     let manifest = registry::fetch_manifest_uncached(&agent, name, &options)?;
     let info = registry::resolve_version(&manifest, range)?;
 
-    println!("{name}@{}", info.version);
+    println!(
+        "{} {}{}",
+        ui::bold_cyan("⚓"),
+        ui::bold(name),
+        ui::cyan(&format!("@{}", info.version))
+    );
     if let Some(desc) = &manifest.description {
-        println!("{desc}");
+        println!("  {}", ui::dim(desc));
     }
     if let Some(home) = &manifest.homepage {
-        println!("homepage: {home}");
+        println!("  {} {}", ui::dim("homepage:"), home);
     }
     if let Some(lic) = &manifest.license {
-        println!("license: {lic}");
+        println!("  {} {}", ui::dim("license: "), lic);
     }
     if !info.dependencies.is_empty() {
-        println!("dependencies: {}", info.dependencies.len());
+        println!("  {} {}", ui::dim("deps:    "), info.dependencies.len());
         for (k, v) in &info.dependencies {
-            println!("  {k}: {v}");
+            println!("    {} {}", k, ui::cyan(v));
         }
     }
-    println!("tarball: {}", info.dist.tarball);
+    println!("  {} {}", ui::dim("tarball: "), ui::dim(&info.dist.tarball));
     Ok(())
 }
 
@@ -707,7 +763,7 @@ fn run() -> Result<(), String> {
             Ok(())
         }
         Some("--version" | "-V") => {
-            println!("sailor {VERSION}");
+            println!("{} {}", ui::bold_cyan("⚓ sailor"), ui::dim(&format!("v{VERSION}")));
             Ok(())
         }
         Some("init") => cmd_init(&cwd),
@@ -726,7 +782,7 @@ fn run() -> Result<(), String> {
 
 fn main() -> ExitCode {
     if let Err(err) = run() {
-        eprintln!("error: {err}");
+        ui::error(&err);
         ExitCode::FAILURE
     } else {
         ExitCode::SUCCESS

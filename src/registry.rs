@@ -6,6 +6,7 @@ use crate::config::RegistryConfig;
 use crate::lockfile::{LOCKFILE_NAME, LockedPackage, Lockfile};
 use crate::package::PackageJson;
 use crate::semver;
+use crate::ui;
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use flate2::read::GzDecoder;
 use ring::digest;
@@ -1007,7 +1008,7 @@ pub fn resolve_and_install(
                 if let Some(dep_msg) = &info.deprecated
                     && !options.quiet
                 {
-                    eprintln!("warning: deprecated {pkg_name}@{}: {dep_msg}", info.version);
+                    ui::warn(&format!("deprecated {pkg_name}@{}: {dep_msg}", info.version));
                 }
 
                 for (peer_name, peer_range) in &info.peer_dependencies {
@@ -1074,9 +1075,9 @@ pub fn resolve_and_install(
                 .get(&format!("node_modules/{peer_name}"))
                 .is_some_and(|p| semver::matches(&peer_range, &p.version));
             if !ok {
-                eprintln!(
-                    "warning: {requester} requires peer {peer_name}@{peer_range}, which is not installed"
-                );
+                ui::warn(&format!(
+                    "{requester} requires peer {peer_name}@{peer_range}, which is not installed"
+                ));
             }
         }
     }
@@ -1165,7 +1166,12 @@ pub fn resolve_and_install(
                 Ok(()) => {
                     if !options.quiet {
                         let ver = &lock_packages[&rel_path].version;
-                        println!("+ {rel_path}@{ver}");
+                        println!(
+                            "  {} {}{}",
+                            ui::green("+"),
+                            rel_path,
+                            ui::cyan(&format!("@{ver}"))
+                        );
                     }
                     newly_installed.push((rel_path, dest));
                 }
