@@ -32,6 +32,7 @@ impl DiskCache {
         Self { root }
     }
 
+    #[allow(dead_code)]
     pub fn at(root: PathBuf) -> Self {
         Self { root }
     }

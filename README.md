@@ -21,15 +21,22 @@ cargo install --path .
 ## Usage
 
 ```bash
-sailor init                   # Create a minimal package.json
-sailor add <pkg[@ver]...>     # Install packages into node_modules/
-sailor install                # Install dependencies from package.json (alias: i)
-sailor run <script>           # Run a package.json script
-sailor list                   # List installed packages (alias: ls)
-sailor remove <pkg...>        # Remove packages (aliases: rm, uninstall)
+sailor init                       # Create a minimal package.json
+sailor add <pkg[@ver]...>         # Install packages (-D for devDependencies, -O for optionalDependencies)
+sailor install                    # Install dependencies from sailor.lock / package.json (alias: i)
+sailor update [pkg...]            # Update packages to latest matching versions (alias: upgrade)
+sailor remove <pkg...>            # Remove packages and prune orphan dependencies (aliases: rm, uninstall)
+sailor run <script> [args...]     # Run a package.json script (with pre/post hooks)
+sailor exec <cmd> [args...]       # Execute a binary from node_modules/.bin (alias: x)
+sailor list                       # Show dependency tree (alias: ls, supports --depth and --json)
+sailor outdated                   # Check for outdated direct dependencies (supports --json)
+sailor info <pkg[@ver]>           # Show registry metadata for a package (alias: view)
+sailor why <pkg>                  # Show why a package is installed
 ```
 
-## Notes
+## Features
 
-- Resolves dependencies from `https://registry.npmjs.org` into a flat `node_modules/` and links binaries in `node_modules/.bin/`.
-- Installs `dependencies` only (no lockfile, lifecycle scripts, or `devDependencies`/`peerDependencies`).
+- **Lockfile & Cache:** Deterministic `sailor.lock` (`--frozen-lockfile`), local disk cache (`--offline`), and concurrent downloads.
+- **Full Dependency Graph:** Supports `dependencies`, `devDependencies` (`--production` / `--omit=dev`), `optionalDependencies` (`os`/`cpu` checks), `peerDependencies` warnings, `npm:` aliases, and nested `node_modules/` on version conflicts.
+- **Registry & Auth:** Reads `.npmrc` (`registry`, `@scope:registry`, `_authToken` with `${ENV_VAR}`), `NPM_TOKEN`, and `--registry`.
+- **Security:** HTTPS enforcement, SSRF checks, SRI (`sha512`/`sha384`/`sha256`) & `shasum` verification, atomic path-traversal-safe extraction, and `.bin/` hijack protection.
