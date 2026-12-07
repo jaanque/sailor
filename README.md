@@ -3,7 +3,7 @@
 </p>
 
 <p align="center">
-  Ultra-minimal Node.js package manager written in Rust.
+  Fast, central-store Node.js package manager written in Rust.
 </p>
 
 <p align="center">
@@ -16,6 +16,13 @@
 
 ```bash
 cargo install --path .
+```
+
+Or build the optimized release binary directly:
+
+```bash
+cargo build --release
+./target/release/sailor --help
 ```
 
 ## Usage
@@ -34,9 +41,34 @@ sailor info <pkg[@ver]>           # Show registry metadata for a package (alias:
 sailor why <pkg>                  # Show why a package is installed
 ```
 
-## Features
+### Common Flags
 
-- **Lockfile & Cache:** Deterministic `sailor.lock` (`--frozen-lockfile`), local disk cache (`--offline`), and concurrent downloads.
-- **Full Dependency Graph:** Supports `dependencies`, `devDependencies` (`--production` / `--omit=dev`), `optionalDependencies` (`os`/`cpu` checks), `peerDependencies` warnings, `npm:` aliases, and nested `node_modules/` on version conflicts.
-- **Registry & Auth:** Reads `.npmrc` (`registry`, `@scope:registry`, `_authToken` with `${ENV_VAR}`), `NPM_TOKEN`, and `--registry`.
-- **Security:** HTTPS enforcement, SSRF checks, SRI (`sha512`/`sha384`/`sha256`) & `shasum` verification, atomic path-traversal-safe extraction, and `.bin/` hijack protection.
+- `-D, --save-dev` / `-O, --save-optional` — Save added packages to `devDependencies` or `optionalDependencies`
+- `--production` / `--omit=dev` — Skip `devDependencies` during install
+- `--frozen-lockfile` — Fail if `sailor.lock` is missing or out of sync with `package.json`
+- `--offline` — Resolve and install strictly from the local cache
+- `--ignore-scripts` — Skip `preinstall`, `install`, and `postinstall` lifecycle scripts
+- `--registry <url>` — Override the registry URL
+- `-q, --quiet` / `-v, --verbose` — Control output verbosity (`NO_COLOR` disables ANSI colors)
+
+## How It Works
+
+### 1. Central Store & Symlinks (`~/.cache/sailor/store/`)
+Unlike `npm`, which copies unpacked package files into every project's `node_modules/`, `sailor` downloads and unpacks each package **once** into a content-addressed global store (`~/.cache/sailor/store/<sha256>/`, configurable via `SAILOR_CACHE_DIR`).
+- Every project's `node_modules/<pkg>` is a **directory symlink** pointing to that shared store entry, so 1,000 projects using the same package share a single copy on disk.
+- If a package must host a nested `node_modules/` folder due to a version conflict, only that parent package is materialized (via `clonefile` on macOS APFS, hardlinks, or copy fallback) so the shared store remains immutable.
+- `sailor run` and `sailor exec` set `NODE_PRESERVE_SYMLINKS=1` so Node.js resolves transitive imports from the project's `node_modules/`.
+
+### 2. Streaming I/O & Low Memory Footprint
+- **Tarballs:** HTTP downloads stream directly to disk in a fixed **32 KB buffer** while computing SRI (`sha512`/`sha384`/`sha256`) or `shasum` (`sha1`) digests on the fly, then unpack via `BufReader` without buffering entire `.tgz` archives in RAM.
+- **Concurrency:** Manifest prefetching and store population run across an 8-worker dynamic queue (`AtomicUsize` work-stealing), grouped by `node_modules/` nesting depth.
+
+### 3. Dependency Resolution & Lockfile (`sailor.lock`)
+- Full SemVer 2.0 range matching (`^`, `~`, `-`, `||`, comparisons, partial versions, prereleases) and `npm:` package aliases.
+- Supports `dependencies`, `devDependencies`, `optionalDependencies` (with `os`/`cpu` platform filtering), and `peerDependencies` warnings.
+- Writes deterministic `sailor.lock` files; subsequent installs skip registry lookups when `sailor.lock` already satisfies `package.json`.
+- `sailor remove` prunes unreachable transitive dependencies and cleans broken symlinks in `node_modules/.bin/`.
+
+### 4. Registry Config & Security
+- Reads project and user `.npmrc` files (`registry`, `@scope:registry`, `//host/:_authToken` with `${ENV_VAR}` expansion) as well as `NPM_TOKEN` and `npm_config_registry`.
+- Enforces HTTPS tarball URLs, blocks private/loopback/metadata IPs (SSRF protection), verifies tarball integrity before unpacking, guards against tar path-traversal/zip-bombs, and prevents `.bin/` symlink hijacking.
