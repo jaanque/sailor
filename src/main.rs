@@ -176,6 +176,31 @@ fn collect_roots_from_pkg(pkg: &PackageJson, production: bool) -> Vec<RootSpec> 
     roots
 }
 
+fn ensure_gitignore(cwd: &Path) -> Result<Option<&'static str>, String> {
+    let gitignore_path = cwd.join(".gitignore");
+    if !gitignore_path.exists() {
+        fs::write(&gitignore_path, "node_modules/\n")
+            .map_err(|e| format!("failed to write {}: {e}", gitignore_path.display()))?;
+        return Ok(Some("created"));
+    }
+    let existing = fs::read_to_string(&gitignore_path)
+        .map_err(|e| format!("failed to read {}: {e}", gitignore_path.display()))?;
+    let already_ignored = existing
+        .lines()
+        .any(|l| matches!(l.trim(), "node_modules" | "node_modules/" | "/node_modules" | "/node_modules/"));
+    if already_ignored {
+        return Ok(None);
+    }
+    let sep = if existing.is_empty() || existing.ends_with('\n') {
+        ""
+    } else {
+        "\n"
+    };
+    fs::write(&gitignore_path, format!("{existing}{sep}node_modules/\n"))
+        .map_err(|e| format!("failed to write {}: {e}", gitignore_path.display()))?;
+    Ok(Some("updated"))
+}
+
 fn cmd_init(cwd: &Path) -> Result<(), String> {
     let pkg_path = cwd.join("package.json");
     if pkg_path.exists() {
@@ -187,6 +212,14 @@ fn cmd_init(cwd: &Path) -> Result<(), String> {
         ui::bold_cyan("⚓"),
         ui::cyan(&pkg_path.display().to_string())
     );
+    if let Some(action) = ensure_gitignore(cwd)? {
+        println!(
+            "  {} {} {}",
+            ui::green("+"),
+            cwd.join(".gitignore").display(),
+            ui::dim(&format!("({action}, ignores node_modules/)"))
+        );
+    }
     Ok(())
 }
 
@@ -821,5 +854,31 @@ mod tests {
         assert!(f.frozen_lockfile);
         assert_eq!(f.registry.as_deref(), Some("https://npm.test"));
         assert_eq!(f.positionals, vec!["lodash", "chalk@^5.0.0"]);
+    }
+
+    #[test]
+    fn test_cmd_init_creates_package_json_and_gitignore() {
+        let base = env::temp_dir().join(format!("sailor-init-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+
+        cmd_init(&base).unwrap();
+        assert!(base.join("package.json").exists());
+        assert_eq!(
+            fs::read_to_string(base.join(".gitignore")).unwrap(),
+            "node_modules/\n"
+        );
+
+        // Existing .gitignore should preserve existing rules
+        let base2 = base.join("existing");
+        fs::create_dir_all(&base2).unwrap();
+        fs::write(base2.join(".gitignore"), "*.log").unwrap();
+        cmd_init(&base2).unwrap();
+        assert_eq!(
+            fs::read_to_string(base2.join(".gitignore")).unwrap(),
+            "*.log\nnode_modules/\n"
+        );
+
+        let _ = fs::remove_dir_all(&base);
     }
 }
