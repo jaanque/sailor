@@ -28,7 +28,7 @@ cargo build --release
 ## Usage
 
 ```bash
-sailor init                       # Create a minimal package.json
+sailor init                       # Create package.json and .gitignore (ignores node_modules/)
 sailor add <pkg[@ver]...>         # Install packages (-D for devDependencies, -O for optionalDependencies)
 sailor install                    # Install dependencies from sailor.lock / package.json (alias: i)
 sailor update [pkg...]            # Update packages to latest matching versions (alias: upgrade)
@@ -63,10 +63,10 @@ Unlike `npm`, which copies unpacked package files into every project's `node_mod
 - **Tarballs:** HTTP downloads stream directly to disk in a fixed **32 KB buffer** while computing SRI (`sha512`/`sha384`/`sha256`) or `shasum` (`sha1`) digests on the fly, then unpack via `BufReader` without buffering entire `.tgz` archives in RAM.
 - **Concurrency:** Manifest prefetching and store population run across an 8-worker dynamic queue (`AtomicUsize` work-stealing), grouped by `node_modules/` nesting depth.
 
-### 3. Dependency Resolution & Lockfile (`sailor.lock`)
+### 3. Dependency Resolution & Compact Lockfile (`sailor.lock`)
 - Full SemVer 2.0 range matching (`^`, `~`, `-`, `||`, comparisons, partial versions, prereleases) and `npm:` package aliases.
 - Supports `dependencies`, `devDependencies`, `optionalDependencies` (with `os`/`cpu` platform filtering), and `peerDependencies` warnings.
-- Writes deterministic `sailor.lock` files; subsequent installs skip registry lookups when `sailor.lock` already satisfies `package.json`.
+- Writes a compact, deterministic `sailor.lock` (valid JSON with **1 line per package**, short keys, omitted default registry URLs / `node_modules/` prefixes / redundant `shasum`, and streaming `BufReader`/`BufWriter` I/O); subsequent installs skip registry lookups when `sailor.lock` already satisfies `package.json`.
 - `sailor remove` prunes unreachable transitive dependencies and cleans broken symlinks in `node_modules/.bin/`.
 
 ### 4. Registry Config & Security
