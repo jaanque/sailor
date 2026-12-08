@@ -2,8 +2,8 @@
 // Supports concurrent downloads, conflict nesting, optional/dev/peer deps, and security guards.
 
 use crate::cache::DiskCache;
-use crate::config::RegistryConfig;
-use crate::lockfile::{LOCKFILE_NAME, LockedPackage, Lockfile};
+use crate::config::{DEFAULT_REGISTRY, RegistryConfig};
+use crate::lockfile::{LOCKFILE_NAME, LockedPackage, Lockfile, standard_tarball_url};
 use crate::package::PackageJson;
 use crate::semver;
 use crate::ui;
@@ -1111,11 +1111,24 @@ pub fn resolve_and_install(
                     resolved_roots.push((alias.clone(), info.version.clone()));
                 }
 
+                let resolved = if alias == pkg_name
+                    && info.dist.tarball
+                        == standard_tarball_url(DEFAULT_REGISTRY, &pkg_name, &info.version)
+                {
+                    None
+                } else {
+                    Some(info.dist.tarball.clone())
+                };
+                let shasum = if info.dist.integrity.is_some() {
+                    None
+                } else {
+                    info.dist.shasum.clone()
+                };
                 let locked = LockedPackage {
                     version: info.version.clone(),
-                    resolved: info.dist.tarball.clone(),
+                    resolved,
                     integrity: info.dist.integrity.clone(),
-                    shasum: info.dist.shasum.clone(),
+                    shasum,
                     dependencies: info.dependencies.clone(),
                     optional_dependencies: info.optional_dependencies.clone(),
                     dev: is_dev,
@@ -1225,7 +1238,7 @@ pub fn resolve_and_install(
                             }
                             let (rel_path, locked, dest) = &items_ref[i];
                             let dist = DistInfo {
-                                tarball: locked.resolved.clone(),
+                                tarball: locked.resolved_url(rel_path),
                                 integrity: locked.integrity.clone(),
                                 shasum: locked.shasum.clone(),
                             };
